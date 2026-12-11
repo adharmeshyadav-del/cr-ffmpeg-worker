@@ -1,0 +1,157 @@
+name: Media Compression Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Job identifier"
+        required: true
+        type: string
+      mode:
+        description: "multi (1080p+720p+360p) or single (1080p)"
+        required: false
+        default: "multi"
+        type: string
+      preset:
+        description: "x264 preset"
+        required: false
+        default: "superfast"
+        type: string
+      watermark:
+        description: "Optional top-right watermark text"
+        required: false
+        default: "mewtv.cc"
+        type: string
+
+jobs:
+  encode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: ["1080p", "720p", "360p"]
+    steps:
+      - name: Check mode for tier
+        id: check
+        run: |
+          if [ "${{ inputs.mode }}" = "single" ] && [ "${{ matrix.tier }}" != "1080p" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install ffmpeg and font
+        if: steps.check.outputs.skip == 'false'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+
+      - name: Download input video
+        if: steps.check.outputs.skip == 'false'
+        run: |
+          curl -fsSL -H "x-cr-token: ${{ secrets.CR_WORKER_TOKEN }}" \
+            "${{ secrets.CR_WORKER_BASE_URL }}/api/internal/cr-job/${{ inputs.job_id }}/input" \
+            -o input.mp4
+          ls -lh input.mp4
+
+      - name: Encode ${{ matrix.tier }}
+        if: steps.check.outputs.skip == 'false'
+        run: |
+          TIER="${{ matrix.tier }}"
+          WM="${{ inputs.watermark }}"
+          FONT="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+          WM_FILTER=""
+          if [ -n "$WM" ] && [ -f "$FONT" ]; then
+            SAFE_WM=$(printf '%s' "$WM" | sed "s/'/\\\\'/g")
+            WM_FILTER="drawtext=fontfile=$FONT:text='$SAFE_WM':fontsize=24:fontcolor=white@0.28:shadowcolor=black@0.22:shadowx=1:shadowy=1:x=w-tw-24:y=18,"
+          fi
+
+          if [ "$TIER" = "1080p" ]; then
+            SCALE="scale=-2:'min(1080,ih)'"
+            CRF="22"; MAXRATE="3600k"; BUFSIZE="7200k"
+          elif [ "$TIER" = "720p" ]; then
+            SCALE="scale=-2:720"
+            CRF="23"; MAXRATE="1800k"; BUFSIZE="3600k"
+          else
+            SCALE="scale=-2:360"
+            CRF="25"; MAXRATE="650k"; BUFSIZE="1300k"
+          fi
+
+          # Apply watermark before downscaling when source is <=1080p, or after scaling to 1080p
+          VF="scale=-2:'min(1080,ih)',${WM_FILTER}${SCALE}"
+          if [ "$TIER" = "1080p" ]; then
+            VF="scale=-2:'min(1080,ih)',${WM_FILTER}null"
+          fi
+
+          ffmpeg -hide_banner -loglevel error -y -i input.mp4 \
+            -vf "$VF" -map 0:v:0 -an -c:v libx264 \
+            -preset "${{ inputs.preset }}" -crf "$CRF" \
+            -maxrate "$MAXRATE" -bufsize "$BUFSIZE" \
+            -force_key_frames "expr:gte(t,n_forced*3)" \
+            -pix_fmt yuv420p -movflags +faststart "out_${TIER}.mp4"
+          rm -f input.mp4
+          ls -lh "out_${TIER}.mp4"
+
+      - name: Upload ${{ matrix.tier }} in chunks
+        if: steps.check.outputs.skip == 'false'
+        run: |
+          node -e '
+            const fs = require("fs");
+            const base = process.env.BASE;
+            const tok = process.env.TOK;
+            const jobId = process.env.JOB_ID;
+            const tier = process.env.TIER;
+            const CHUNK = 40 * 1024 * 1024;
+            const fpath = `out_${tier}.mp4`;
+            (async () => {
+              const fd = fs.openSync(fpath, "r");
+              const size = fs.fstatSync(fd).size;
+              let offset = 0, part = 0;
+              while (offset < size) {
+                const len = Math.min(CHUNK, size - offset);
+                const buf = Buffer.allocUnsafe(len);
+                fs.readSync(fd, buf, 0, len, offset);
+                let ok = false;
+                for (let t = 1; t <= 4; t++) {
+                  try {
+                    const r = await fetch(`${base}/api/internal/cr-job/${jobId}/chunk?file=${tier}&part=${part}`, {
+                      method: "POST",
+                      headers: { "x-cr-token": tok, "content-type": "application/octet-stream" },
+                      body: buf,
+                      signal: AbortSignal.timeout(120000)
+                    });
+                    if (r.ok) { ok = true; break; }
+                  } catch {}
+                  await new Promise(r => setTimeout(r, 2000 * t));
+                }
+                if (!ok) throw new Error(`Chunk upload failed for ${tier} part ${part}`);
+                offset += len;
+                part++;
+              }
+              fs.closeSync(fd);
+              fs.unlinkSync(fpath);
+              console.log(`Uploaded ${tier}: ${Math.round(size/1048576)}MB (${part} parts)`);
+            })().catch(e => { console.error(e); process.exit(1); });
+          '
+        env:
+          BASE: ${{ secrets.CR_WORKER_BASE_URL }}
+          TOK: ${{ secrets.CR_WORKER_TOKEN }}
+          JOB_ID: ${{ inputs.job_id }}
+          TIER: ${{ matrix.tier }}
+
+  finalize:
+    needs: encode
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Complete or Fail callback
+        run: |
+          if [ "${{ needs.encode.result }}" = "success" ]; then
+            curl -fsS -X POST -H "x-cr-token: ${{ secrets.CR_WORKER_TOKEN }}" \
+              -H "content-type: application/json" -d '{"status":"done"}' \
+              "${{ secrets.CR_WORKER_BASE_URL }}/api/internal/cr-job/${{ inputs.job_id }}/complete"
+          else
+            curl -fsS -X POST -H "x-cr-token: ${{ secrets.CR_WORKER_TOKEN }}" \
+              -H "content-type: application/json" -d '{"error":"encode_matrix_failed"}' \
+              "${{ secrets.CR_WORKER_BASE_URL }}/api/internal/cr-job/${{ inputs.job_id }}/fail" || true
+            exit 1
+          fi
