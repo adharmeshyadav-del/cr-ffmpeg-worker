@@ -100,7 +100,7 @@ jobs:
             -vf "$VF" -map 0:v:0 -an -c:v libx264 \
             -preset "${{ inputs.preset }}" -tune animation -crf "$CRF" \
             -maxrate "$MAXRATE" -bufsize "$BUFSIZE" \
-            -force_key_frames "expr:gte(t,n_forced*3)" \
+            -force_key_frames "expr:gte(t,n_forced*4)" \
             -pix_fmt yuv420p -movflags +faststart "out_${TIER}.mp4"
           rm -f input.mp4
           ls -lh "out_${TIER}.mp4"
