@@ -26,7 +26,7 @@ on:
 jobs:
   encode:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -37,6 +37,7 @@ jobs:
         run: |
           if [ "${{ inputs.mode }}" = "single" ] && [ "${{ matrix.tier }}" != "1080p" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ inputs.mode }}" = "dual" ] && [ "${{ matrix.tier }}" = "360p" ]; then
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
