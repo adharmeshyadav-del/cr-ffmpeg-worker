@@ -97,7 +97,7 @@ jobs:
 
           ffmpeg -hide_banner -loglevel error -y -i input.mp4 \
             -vf "$VF" -map 0:v:0 -an -c:v libx264 \
-            -preset "${{ inputs.preset }}" -crf "$CRF" \
+            -preset "${{ inputs.preset }}" -tune animation -crf "$CRF" \
             -maxrate "$MAXRATE" -bufsize "$BUFSIZE" \
             -force_key_frames "expr:gte(t,n_forced*3)" \
             -pix_fmt yuv420p -movflags +faststart "out_${TIER}.mp4"
