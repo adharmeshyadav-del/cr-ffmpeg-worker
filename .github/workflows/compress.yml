@@ -56,7 +56,7 @@ jobs:
       - name: Download input video
         if: steps.check.outputs.skip == 'false'
         run: |
-          curl -fsSL -H "x-cr-token: ${{ secrets.CR_WORKER_TOKEN }}" \
+          curl -fsSL --retry 6 --retry-delay 3 --retry-all-errors -C - -H "x-cr-token: ${{ secrets.CR_WORKER_TOKEN }}" \
             "${{ secrets.CR_WORKER_BASE_URL }}/api/internal/cr-job/${{ inputs.job_id }}/input" \
             -o input.mp4
           ls -lh input.mp4
