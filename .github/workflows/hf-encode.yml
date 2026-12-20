@@ -95,7 +95,7 @@ jobs:
 
       - name: Package 4s .bin HLS + ASS/VTT & Upload Directly to Hugging Face Bucket
         env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_TOKEN: ${{ inputs.hf_bucket == 'bookoper/anii' && secrets.HF_TOKEN_2 || secrets.HF_TOKEN }}
         run: |
           python3 package_hls.py \
             --input-dir /tmp/work/out \
