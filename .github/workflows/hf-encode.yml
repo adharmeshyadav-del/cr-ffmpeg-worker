@@ -1,0 +1,119 @@
+name: HF Anime Encode & Bucket Upload
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        required: true
+        type: string
+      obf_key:
+        required: true
+        type: string
+      magnet:
+        required: true
+        type: string
+      callback_url:
+        default: ""
+        type: string
+      worker_token:
+        default: ""
+        type: string
+      hf_bucket:
+        required: true
+        type: string
+      hf_key_salt:
+        default: "mewtv_hf_"
+        type: string
+      qualities:
+        default: "1080p"
+        type: string
+      preset:
+        default: "superfast"
+        type: string
+      watermark:
+        default: "mewtv"
+        type: string
+      with_mp4:
+        default: "false"
+        type: string
+
+jobs:
+  encode-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Aria2, FFmpeg & HF CLI
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq aria2 ffmpeg
+          pip install -q huggingface_hub
+
+      - name: Download Torrent Directly on GitHub Runner
+        env:
+          MAGNET: ${{ inputs.magnet }}
+        run: |
+          mkdir -p /tmp/dl /tmp/work/out
+          aria2c --seed-time=0 --max-overall-upload-limit=1K --bt-stop-timeout=150 --enable-dht=true --enable-peer-exchange=true --check-certificate=false -d /tmp/dl "$MAGNET"
+          VIDEO=$(find /tmp/dl -type f \( -iname "*.mkv" -o -iname "*.mp4" \) ! -iregex '.*\(ncop\|nced\|pv\|trailer\|menu\).*' | sort -V | head -n 1)
+          if [ -z "$VIDEO" ]; then
+            echo "ERROR: No video file found in torrent"
+            exit 1
+          fi
+          echo "Downloaded: $VIDEO"
+          mv "$VIDEO" /tmp/work/input.mkv
+          rm -rf /tmp/dl
+
+      - name: Smart Process (H.264 Copy-Only or x265->H.264 Encode, Sub+Dub Audio)
+        run: |
+          VINFO=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,pix_fmt -of csv=p=0 /tmp/work/input.mkv)
+          VCODEC=$(echo "$VINFO" | cut -d',' -f1 | tr -d '\r\n ')
+          VPIX=$(echo "$VINFO" | cut -d',' -f2 | tr -d '\r\n ')
+          ACOUNT=$(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 /tmp/work/input.mkv | wc -l)
+          echo "Detected: video=$VCODEC ($VPIX), audio_tracks=$ACOUNT"
+
+          # Determine Japanese (sub) and English (dub) audio stream indices
+          SUB_IDX=$(ffprobe -v error -select_streams a -show_entries stream=index:stream_tags=language -of csv=p=0 /tmp/work/input.mkv | grep -iE ',(jpn|ja|japanese)$' | head -n 1 | cut -d',' -f1 || true)
+          DUB_IDX=$(ffprobe -v error -select_streams a -show_entries stream=index:stream_tags=language -of csv=p=0 /tmp/work/input.mkv | grep -iE ',(eng|en|english)$' | head -n 1 | cut -d',' -f1 || true)
+          [ -z "$SUB_IDX" ] && SUB_IDX=$(ffprobe -v error -select_streams a:0 -show_entries stream=index -of csv=p=0 /tmp/work/input.mkv | head -n 1)
+
+          if [ "$VCODEC" = "h264" ] && [[ "$VPIX" != *"10"* ]]; then
+            echo "H.264 8-bit detected -> Zero video re-encode (copy-only)"
+            VFLAGS="-c:v copy"
+          else
+            echo "Non-H.264 ($VCODEC/$VPIX) -> Converting to 1080p H.264 (${{ inputs.preset }})"
+            VFLAGS="-vf scale=-2:1080,drawtext=text='${{ inputs.watermark }}':fontcolor=white@0.45:fontsize=20:x=w-tw-16:y=16 -c:v libx264 -preset ${{ inputs.preset }} -crf 23 -maxrate 3600k -bufsize 7200k -pix_fmt yuv420p"
+          fi
+
+          if [ -n "$DUB_IDX" ] && [ "$DUB_IDX" != "$SUB_IDX" ]; then
+            echo "Dual-Audio detected (sub=$SUB_IDX, dub=$DUB_IDX) -> Demuxed video + sub + dub"
+            ffmpeg -y -i /tmp/work/input.mkv -map 0:v:0 -an $VFLAGS -movflags +faststart /tmp/work/out/1080p.mp4
+            ffmpeg -y -i /tmp/work/input.mkv -map "0:${SUB_IDX}" -vn -c:a aac -b:a 128k -ac 2 /tmp/work/out/a_sub.m4a
+            ffmpeg -y -i /tmp/work/input.mkv -map "0:${DUB_IDX}" -vn -c:a aac -b:a 128k -ac 2 /tmp/work/out/a_dub.m4a
+          else
+            ffmpeg -y -i /tmp/work/input.mkv -map 0:v:0 -map "0:${SUB_IDX}" $VFLAGS -c:a aac -b:a 128k -ac 2 -movflags +faststart /tmp/work/out/1080p.mp4
+          fi
+
+      - name: Package 4s .bin HLS + ASS/VTT & Upload Directly to Hugging Face Bucket
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python3 package_hls.py \
+            --input-dir /tmp/work/out \
+            --raw-file /tmp/work/input.mkv \
+            --job-id "${{ inputs.job_id }}" \
+            --obf-key "${{ inputs.obf_key }}" \
+            --hf-bucket "${{ inputs.hf_bucket }}" \
+            --hf-key-salt "${{ inputs.hf_key_salt }}" \
+            --qualities "${{ inputs.qualities }}" \
+            --with-mp4 "${{ inputs.with_mp4 }}" \
+            --callback-url "${{ inputs.callback_url }}" \
+            --worker-token "${{ inputs.worker_token }}"
+
+      - name: Notify Failure Callback
+        if: failure() && inputs.callback_url != ''
+        run: |
+          curl -sS -X POST "${{ inputs.callback_url }}" \
+            -H "Content-Type: application/json" \
+            -H "x-worker-token: ${{ inputs.worker_token }}" \
+            -H "User-Agent: HF-Worker/1.0" \
+            -d '{"ok":false,"job_id":"${{ inputs.job_id }}","error":"github_action_failed"}' || true
