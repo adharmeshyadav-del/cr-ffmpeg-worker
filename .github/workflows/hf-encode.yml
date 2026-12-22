@@ -10,7 +10,10 @@ on:
         required: true
         type: string
       magnet:
-        required: true
+        default: ""
+        type: string
+      input_url:
+        default: ""
         type: string
       callback_url:
         default: ""
@@ -46,23 +49,33 @@ jobs:
 
       - name: Setup Aria2, FFmpeg & HF CLI
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq aria2 ffmpeg
+          if [ -z "${{ inputs.input_url }}" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq aria2 ffmpeg
+          else
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          fi
           pip install -q huggingface_hub
 
-      - name: Download Torrent Directly on GitHub Runner
+      - name: Fetch Source Video (Relay HTTP or Magnet)
         env:
           MAGNET: ${{ inputs.magnet }}
+          INPUT_URL: ${{ inputs.input_url }}
         run: |
           mkdir -p /tmp/dl /tmp/work/out
-          aria2c --seed-time=0 --max-overall-upload-limit=1K --bt-stop-timeout=150 --enable-dht=true --enable-peer-exchange=true --check-certificate=false -d /tmp/dl "$MAGNET"
-          VIDEO=$(find /tmp/dl -type f \( -iname "*.mkv" -o -iname "*.mp4" \) ! -iregex '.*\(ncop\|nced\|pv\|trailer\|menu\).*' | sort -V | head -n 1)
-          if [ -z "$VIDEO" ]; then
-            echo "ERROR: No video file found in torrent"
-            exit 1
+          if [ -n "$INPUT_URL" ]; then
+            curl -g -fSL -H "x-worker-token: ${{ inputs.worker_token }}" "$INPUT_URL" -o /tmp/work/input.mkv
+            curl -s -X DELETE -H "x-worker-token: ${{ inputs.worker_token }}" "$INPUT_URL" || true
+          else
+            aria2c --seed-time=0 --max-overall-upload-limit=1K --bt-stop-timeout=150 --enable-dht=true --enable-peer-exchange=true --check-certificate=false -d /tmp/dl "$MAGNET"
+            VIDEO=$(find /tmp/dl -type f \( -iname "*.mkv" -o -iname "*.mp4" \) ! -iregex '.*\(ncop\|nced\|pv\|trailer\|menu\).*' | sort -V | head -n 1)
+            if [ -z "$VIDEO" ]; then
+              echo "ERROR: No video file found in torrent"
+              exit 1
+            fi
+            echo "Downloaded: $VIDEO"
+            mv "$VIDEO" /tmp/work/input.mkv
+            rm -rf /tmp/dl
           fi
-          echo "Downloaded: $VIDEO"
-          mv "$VIDEO" /tmp/work/input.mkv
-          rm -rf /tmp/dl
 
       - name: Smart Process (H.264 Copy-Only or x265->H.264 Encode, Sub+Dub Audio)
         run: |
